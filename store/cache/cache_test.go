@@ -2,7 +2,9 @@ package cache_test
 
 import (
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	dbm "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/iavl"
@@ -98,4 +100,45 @@ func TestCacheWrap(t *testing.T) {
 
 	cacheWrapper := mngr.GetStoreCache(sKey, store).CacheWrap()
 	require.IsType(t, &cachekv.Store{}, cacheWrapper)
+}
+
+// slowGetStore holds every Get open for a while after reading, so a write can
+// land between a cache miss's read and its cache insert.
+type slowGetStore struct {
+	types.CommitKVStore
+	readDone chan struct{}
+	once     *sync.Once
+}
+
+func (s slowGetStore) Get(key []byte) []byte {
+	value := s.CommitKVStore.Get(key)
+	s.once.Do(func() { close(s.readDone) })
+	time.Sleep(100 * time.Millisecond)
+	return value
+}
+
+// A cache miss that reads a key while a write deletes it must not put the
+// deleted value back into the cache.
+func TestGetMissDoesNotRestoreDeletedValue(t *testing.T) {
+	db := wrapper.NewDBWrapper(dbm.NewMemDB())
+	tree := iavl.NewMutableTree(db, 100, false, log.NewNopLogger())
+	store := iavlstore.UnsafeNewStore(tree)
+	key := []byte("balance")
+	store.Set(key, []byte("521123"))
+
+	readDone := make(chan struct{})
+	kvStore := cache.NewCommitKVStoreCache(slowGetStore{CommitKVStore: store, readDone: readDone, once: &sync.Once{}}, cache.DefaultCommitKVStoreCacheSize)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = kvStore.Get(key) // misses, reads "521123"
+	}()
+	<-readDone
+	kvStore.Delete(key)
+	wg.Wait()
+
+	require.Nil(t, store.Get(key))
+	require.Nil(t, kvStore.Get(key), "deleted value was restored to the cache")
 }

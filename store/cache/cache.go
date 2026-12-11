@@ -2,6 +2,7 @@ package cache
 
 import (
 	"fmt"
+	"sync"
 
 	lru "github.com/hashicorp/golang-lru"
 
@@ -28,6 +29,13 @@ type (
 	CommitKVStoreCache struct {
 		types.CommitKVStore
 		cache *lru.ARCCache
+
+		// mtx makes a cache miss (read the store, then insert into the cache)
+		// atomic with respect to Set and Delete. Without it, a reader outside
+		// block execution (e.g. a gRPC Simulate on checkState) can read a value,
+		// lose the race to a Delete that clears it from the cache and the
+		// store, then insert the deleted value, which every later Get returns.
+		mtx sync.Mutex
 	}
 
 	// CommitKVStoreCacheManager maintains a mapping from a StoreKey to a
@@ -107,7 +115,16 @@ func (ckv *CommitKVStoreCache) Get(key []byte) []byte {
 		return valueI.([]byte)
 	}
 
-	// cache miss; write to cache
+	// cache miss; read the store and write to cache as one step, so a
+	// concurrent Set or Delete cannot land in between.
+	ckv.mtx.Lock()
+	defer ckv.mtx.Unlock()
+
+	// A writer may have filled the entry while we waited for the lock.
+	if valueI, ok := ckv.cache.Get(keyStr); ok {
+		return valueI.([]byte)
+	}
+
 	value := ckv.CommitKVStore.Get(key)
 	ckv.cache.Add(keyStr, value)
 
@@ -120,6 +137,9 @@ func (ckv *CommitKVStoreCache) Set(key, value []byte) {
 	types.AssertValidKey(key)
 	types.AssertValidValue(value)
 
+	ckv.mtx.Lock()
+	defer ckv.mtx.Unlock()
+
 	ckv.cache.Add(string(key), value)
 	ckv.CommitKVStore.Set(key, value)
 }
@@ -127,6 +147,9 @@ func (ckv *CommitKVStoreCache) Set(key, value []byte) {
 // Delete removes a key/value pair from both the write-through cache and the
 // underlying CommitKVStore.
 func (ckv *CommitKVStoreCache) Delete(key []byte) {
+	ckv.mtx.Lock()
+	defer ckv.mtx.Unlock()
+
 	ckv.cache.Remove(string(key))
 	ckv.CommitKVStore.Delete(key)
 }
